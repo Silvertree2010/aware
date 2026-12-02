@@ -6,7 +6,7 @@ and follow it for the rest of the session. If you were asked to change this repo
 
 <div align="center">
 
-<img src="assets/logo.png" alt="aware" width="180">
+<img src="assets/logo.gif" alt="aware" width="200">
 
 # aware
 
@@ -178,6 +178,10 @@ To work on this repo itself, read [`AGENTS.md`](AGENTS.md).
 ## Contributing
 
 Issues and PRs are welcome, especially hooks for other agents, a PowerShell port, and more environment probes. Keep `bin/aware` POSIX `sh` with zero dependencies, and keep `AWARE.md` self-contained. Details are in [`AGENTS.md`](AGENTS.md).
+
+## Credits
+
+Logo: the "Aware" emote ([7TV, uploaded by megakill3](https://7tv.app/emotes/01FFWH9WV80000JT8GHDKHJNZC)), based on a classic rage-comic face. Not covered by this repository's license.
 
 ## License
 
