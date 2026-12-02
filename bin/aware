@@ -82,6 +82,8 @@ prune() {
 
 ramfree() {
   if [ "$OS" = Darwin ]; then
+    pc=$(memory_pressure -Q 2>/dev/null | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
+    [ -n "$pc" ] && { echo $(( $(ramtot) * pc / 100 )); return; }
     ps=$(sysctl -n hw.pagesize)
     vm_stat | awk -v ps="$ps" '/Pages free/{f=$3}/Pages inactive/{i=$3}/Pages speculative/{s=$3}/Pages purgeable/{p=$3}END{printf "%d", (f+i+s+p)*ps/1048576}'
   else
