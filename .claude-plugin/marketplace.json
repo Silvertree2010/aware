@@ -1,0 +1,12 @@
+{
+  "name": "aware",
+  "owner": { "name": "Silvertree2010" },
+  "metadata": { "description": "Runtime awareness modules for LLM agents." },
+  "plugins": [
+    {
+      "name": "aware",
+      "source": "./",
+      "description": "Runtime awareness for agents: time, environment, peer sessions, token limits, user expertise."
+    }
+  ]
+}

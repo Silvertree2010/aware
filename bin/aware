@@ -1,0 +1,382 @@
+#!/bin/sh
+set -u
+
+H="${AWARE_HOME:-$HOME/.aware}"
+S="$H/sessions"
+I="$H/inbox"
+mkdir -p "$S" "$I" 2>/dev/null
+OS=$(uname -s)
+NOW=$(date +%s)
+
+die() { echo "aware: $*" >&2; exit 1; }
+
+jget() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+jnum() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([0-9.]*\).*/\1/p" | head -n 1; }
+
+dur() {
+  t=${1:-0}
+  [ "$t" -lt 0 ] && t=0
+  if [ "$t" -lt 60 ]; then echo "${t}s"
+  elif [ "$t" -lt 3600 ]; then echo "$((t / 60))m"
+  elif [ "$t" -lt 86400 ]; then echo "$((t / 3600))h$((t % 3600 / 60))m"
+  else echo "$((t / 86400))d$((t % 86400 / 3600))h"
+  fi
+}
+
+mb() {
+  v=$(echo "$1" | tr 'a-z' 'A-Z')
+  n=$(echo "$v" | sed 's/[^0-9.]//g')
+  case "$v" in
+    *T*) awk "BEGIN{printf \"%d\", $n*1048576}" ;;
+    *G*) awk "BEGIN{printf \"%d\", $n*1024}" ;;
+    *K*) awk "BEGIN{printf \"%d\", $n/1024}" ;;
+    *) awk "BEGIN{printf \"%d\", $n}" ;;
+  esac
+}
+
+hum() { awk "BEGIN{v=$1; if (v>=1024) printf \"%.1fG\", v/1024; else printf \"%dM\", v}"; }
+
+agents='claude|codex|gemini|aider|opencode|cursor-agent|goose|amp|crush|qwen'
+
+me() {
+  [ -n "${AWARE_ID:-}" ] && { echo "$AWARE_ID"; return; }
+  p=$$
+  n=0
+  while [ "$p" -gt 1 ] && [ $n -lt 30 ]; do
+    c=$(ps -o comm= -p "$p" 2>/dev/null | sed 's#.*/##')
+    a=$(ps -o args= -p "$p" 2>/dev/null)
+    if echo "$c" | grep -qiE "^($agents)\$"; then echo "$p"; return; fi
+    if echo "$a" | grep -qiE "(^|/)($agents)( |\$)"; then echo "$p"; return; fi
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    [ -z "$p" ] && break
+    n=$((n + 1))
+  done
+  echo "$PPID"
+}
+
+ID=$(me)
+F="$S/$ID"
+
+alive() { kill -0 "$1" 2>/dev/null; }
+
+rd() { [ -f "$2" ] && sed -n "s/^$1=//p" "$2" | tail -n 1; }
+
+wr() {
+  [ -f "$F" ] || : > "$F"
+  grep -v "^$1=" "$F" > "$F.t" 2>/dev/null
+  echo "$1=$2" >> "$F.t"
+  mv "$F.t" "$F"
+}
+
+prune() {
+  for f in "$S"/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.t|*.json) continue ;; esac
+    p=$(basename "$f")
+    if ! alive "$p"; then
+      echo "$(rd start "$f")|$NOW|$(rd agent "$f")|$(rd cwd "$f")|$(rd n "$f")" >> "$H/ended.log"
+      rm -f "$f" "$f.json"
+    fi
+  done
+}
+
+ramfree() {
+  if [ "$OS" = Darwin ]; then
+    ps=$(sysctl -n hw.pagesize)
+    vm_stat | awk -v ps="$ps" '/Pages free/{f=$3}/Pages inactive/{i=$3}/Pages speculative/{s=$3}/Pages purgeable/{p=$3}END{printf "%d", (f+i+s+p)*ps/1048576}'
+  else
+    awk '/MemAvailable/{printf "%d", $2/1024}' /proc/meminfo
+  fi
+}
+
+ramtot() {
+  if [ "$OS" = Darwin ]; then
+    echo $(( $(sysctl -n hw.memsize) / 1048576 ))
+  else
+    awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo
+  fi
+}
+
+claims() {
+  t=0
+  for f in "$S"/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.t|*.json) continue ;; esac
+    [ "$(basename "$f")" = "$ID" ] && continue
+    c=$(rd claim "$f")
+    [ -n "$c" ] && t=$((t + c))
+  done
+  echo "$t"
+}
+
+reserve() { mb "${AWARE_RESERVE:-4G}"; }
+
+cmd_now() {
+  echo "now $(date '+%Y-%m-%d %H:%M:%S %Z (%a)') epoch=$NOW"
+}
+
+cloud() {
+  [ -n "${CLAUDE_CODE_REMOTE:-}" ] && { echo "claude-code-remote"; return; }
+  [ -n "${CODESPACES:-}" ] && { echo "codespaces"; return; }
+  [ -n "${GITPOD_WORKSPACE_ID:-}" ] && { echo "gitpod"; return; }
+  [ -f /.dockerenv ] && { echo "container"; return; }
+  grep -qsE 'docker|containerd|kubepods|lxc' /proc/1/cgroup 2>/dev/null && { echo "container"; return; }
+  echo "local"
+}
+
+cmd_env() {
+  if [ "$OS" = Darwin ]; then
+    osn="macOS $(sw_vers -productVersion 2>/dev/null)"
+    cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
+    cores=$(sysctl -n hw.ncpu)
+    gpu="integrated ($cpu, unified memory)"
+    load=$(sysctl -n vm.loadavg | awk '{print $2}')
+  else
+    osn=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr)
+    cpu=$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo | sed 's/^ //')
+    cores=$(nproc 2>/dev/null || echo ?)
+    gpu=$(nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null | head -n 2 | tr '\n' ';')
+    [ -z "$gpu" ] && gpu=$(lspci 2>/dev/null | grep -iE 'vga|3d' | sed 's/.*: //' | head -n 1)
+    [ -z "$gpu" ] && gpu="none detected"
+    load=$(cut -d' ' -f1 /proc/loadavg)
+  fi
+  disk=$(df -h "${PWD}" 2>/dev/null | awk 'NR==2{print $4" free of "$2" ("$5" used)"}')
+  echo "machine $(hostname 2>/dev/null) | $osn | $(uname -m) | where=$(cloud)"
+  echo "cpu $cpu | $cores cores | load1=$load"
+  echo "ram $(hum "$(ramfree)") free of $(hum "$(ramtot)")"
+  echo "gpu $gpu"
+  echo "disk $disk"
+  echo "shell ${SHELL:-?} | user $(id -un) | cwd $PWD"
+  have=""
+  for t in git gh docker podman nix brew apt pacman python3 node bun deno go cargo rustc swift java make cmake jq rg fd ffmpeg curl wget ssh tmux kubectl terraform; do
+    command -v "$t" >/dev/null 2>&1 && have="$have $t"
+  done
+  echo "tools$have"
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "git $(git rev-parse --abbrev-ref HEAD 2>/dev/null) | $(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') changed | last: $(git log -1 --format='%cr: %s' 2>/dev/null)"
+  fi
+}
+
+cmd_reg() {
+  in="${1:-}"
+  [ -f "$F" ] || { : > "$F"; wr start "$NOW"; wr n 0; }
+  [ -n "${AWARE_AGENT:-}" ] && wr agent "$AWARE_AGENT"
+  [ -z "$(rd agent "$F")" ] && wr agent "$(ps -o comm= -p "$ID" 2>/dev/null | sed 's#.*/##')"
+  wr cwd "$PWD"
+  if [ -n "$in" ]; then
+    sid=$(echo "$in" | jget session_id)
+    tp=$(echo "$in" | jget transcript_path)
+    cw=$(echo "$in" | jget cwd)
+    [ -n "$sid" ] && wr sid "$sid"
+    [ -n "$tp" ] && wr tp "$tp"
+    [ -n "$cw" ] && wr cwd "$cw"
+  fi
+}
+
+ctx() {
+  tp=$(rd tp "$F")
+  [ -n "$tp" ] && [ -f "$tp" ] || return
+  u=$(tail -n 400 "$tp" | grep '"usage"' | tail -n 1)
+  [ -z "$u" ] && return
+  a=$(echo "$u" | jnum input_tokens); b=$(echo "$u" | jnum cache_read_input_tokens); c=$(echo "$u" | jnum cache_creation_input_tokens)
+  echo $(( ${a:-0} + ${b:-0} + ${c:-0} ))
+}
+
+cmd_tok() {
+  j="$F.json"
+  out=""
+  if [ -f "$j" ]; then
+    age=$(( NOW - $(rd sl "$F") ))
+    d=$(tr -d '\n ' < "$j")
+    for w in five_hour seven_day; do
+      blk=$(echo "$d" | sed -n "s/.*\"$w\":{\([^}]*\)}.*/\1/p")
+      p=$(echo "$blk" | jnum used_percentage)
+      r=$(echo "$blk" | jnum resets_at)
+      [ -n "$p" ] && out="$out $w=${p%.*}%" && [ -n "$r" ] && out="$out(reset in $(dur $(( ${r%.*} - NOW ))))"
+    done
+    cp=$(echo "$d" | sed -n 's/.*"context_window":{\([^}]*\)}.*/\1/p' | jnum used_percentage)
+    [ -n "$cp" ] && out="$out context=${cp%.*}%"
+    cost=$(echo "$d" | jnum total_cost_usd)
+    [ -n "$cost" ] && out="$out cost=\$$cost"
+    [ "$age" -gt 300 ] && out="$out (stale $(dur "$age"))"
+  fi
+  t=$(ctx)
+  [ -n "$t" ] && out="$out context_tokens=$t"
+  [ -z "$out" ] && out=" unknown (no statusline feed, no transcript; estimate from conversation length)"
+  echo "tokens$out"
+}
+
+cmd_ps() {
+  prune
+  n=0
+  for f in "$S"/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.t|*.json) continue ;; esac
+    p=$(basename "$f")
+    [ "$p" = "$ID" ] && continue
+    c=$(rd claim "$f"); cn=$(rd note "$f")
+    la=$(rd last "$f")
+    rss=$(ps -o rss= -p "$p" 2>/dev/null | tr -d ' ')
+    l="peer pid=$p $(rd agent "$f") cwd=$(rd cwd "$f") up=$(dur $(( NOW - $(rd start "$f") ))) idle=$(dur $(( NOW - ${la:-$NOW} )))"
+    [ -n "$rss" ] && l="$l rss=$(hum $((rss / 1024)))"
+    [ -n "$c" ] && l="$l claim=$(hum "$c")${cn:+ ($cn)}"
+    echo "$l"
+    n=$((n + 1))
+  done
+  [ $n -eq 0 ] && echo "peers none"
+  return 0
+}
+
+cmd_hist() {
+  [ -f "$H/ended.log" ] || { echo "history empty"; return; }
+  tail -n "${1:-10}" "$H/ended.log" | while IFS='|' read -r st en ag cw nn; do
+    echo "ended $(dur $(( NOW - en ))) ago | ran $(dur $(( en - ${st:-$en} ))) | ${ag:-?} | $cw | ${nn:-0} msgs"
+  done
+}
+
+cmd_mem() {
+  fr=$(ramfree); cl=$(claims); rs=$(reserve)
+  ok=$(( fr - cl - rs ))
+  [ $ok -lt 0 ] && ok=0
+  echo "mem free=$(hum "$fr") claimed_by_peers=$(hum "$cl") reserve=$(hum "$rs") usable=$(hum "$ok")"
+  if [ -n "${1:-}" ]; then
+    w=$(mb "$1")
+    if [ "$w" -le "$ok" ]; then echo "fits $(hum "$w")"; else echo "tight $(hum "$w") > usable $(hum "$ok")"; return 3; fi
+  fi
+}
+
+cmd_claim() {
+  [ -n "${1:-}" ] || die "usage: aware claim <size> [note]"
+  cmd_reg
+  w=$(mb "$1")
+  cmd_mem "$1"; rc=$?
+  wr claim "$w"; wr note "${2:-}"; wr claimed "$NOW"
+  echo "claimed $(hum "$w")${2:+ for $2}"
+  return $rc
+}
+
+cmd_release() { [ -f "$F" ] && { wr claim ""; wr note ""; }; echo "released"; }
+
+cmd_msg() {
+  [ $# -ge 2 ] || die "usage: aware msg <pid|all> <text>"
+  to=$1; shift
+  ln="$(date '+%H:%M') from $ID ($(basename "$PWD")): $*"
+  if [ "$to" = all ]; then
+    for f in "$S"/*; do
+      [ -f "$f" ] || continue
+      case "$f" in *.t|*.json) continue ;; esac
+      p=$(basename "$f"); [ "$p" = "$ID" ] && continue
+      echo "$ln" >> "$I/$p"
+    done
+  else
+    echo "$ln" >> "$I/$to"
+  fi
+  echo "sent"
+}
+
+cmd_inbox() {
+  [ -s "$I/$ID" ] || { [ "${1:-}" = q ] || echo "inbox empty"; return; }
+  sed 's/^/msg /' "$I/$ID"
+  : > "$I/$ID"
+}
+
+cmd_tick() {
+  cmd_reg "${1:-}"
+  st=$(rd start "$F"); la=$(rd last "$F"); n=$(rd n "$F"); gs=$(rd gaps "$F")
+  n=$(( ${n:-0} + 1 ))
+  l="now $(date '+%Y-%m-%d %H:%M %Z (%a)') | session $(dur $(( NOW - st ))) | msg #$n"
+  if [ -n "$la" ]; then
+    g=$(( NOW - la ))
+    gs=$(( ${gs:-0} + g ))
+    l="$l | since last msg $(dur "$g")"
+    [ $n -gt 2 ] && l="$l (avg $(dur $(( gs / (n - 1) ))))"
+    wr gaps "$gs"
+  fi
+  wr last "$NOW"; wr n "$n"
+  echo "[aware] $l"
+  h=$(date +%H)
+  [ "$h" -ge 0 ] && [ "$h" -lt 5 ] && echo "[aware] late night"
+  [ -n "$la" ] && [ $(( NOW - la )) -gt 3600 ] && echo "[aware] long pause: re-check state that may have changed (processes, files, git) before relying on it"
+  tk=$(cmd_tok)
+  case "$tk" in *unknown*) ;; *) echo "[aware] $tk" ;; esac
+  prune
+  pc=$(cmd_ps | grep -c '^peer ')
+  [ "$pc" -gt 0 ] && echo "[aware] $pc peer session(s) on this machine; run 'aware ps' before heavy work"
+  cmd_inbox q | sed 's/^/[aware] /'
+  return 0
+}
+
+cmd_sl() {
+  d=$(cat)
+  printf '%s' "$d" > "$F.json"
+  [ -f "$F" ] || cmd_reg "$d"
+  wr sl "$NOW"
+  if [ -n "${AWARE_STATUSLINE_NEXT:-}" ]; then
+    printf '%s' "$d" | sh -c "$AWARE_STATUSLINE_NEXT"
+  else
+    cmd_tok | sed 's/^tokens//'
+  fi
+}
+
+cmd_hook() {
+  in=""
+  [ -t 0 ] || in=$(cat)
+  case "${1:-}" in
+    start)
+      prune
+      cmd_reg "$in"
+      echo "[aware] session start"
+      cmd_now | sed 's/^/[aware] /'
+      cmd_env | sed 's/^/[aware] /'
+      cmd_mem | sed 's/^/[aware] /'
+      cmd_ps | sed 's/^/[aware] /'
+      [ -f "$H/ended.log" ] && cmd_hist 3 | sed 's/^/[aware] /'
+      ;;
+    prompt) cmd_tick "$in" ;;
+    end) prune; rm -f "$F" "$F.json" ;;
+    *) die "usage: aware hook start|prompt|end" ;;
+  esac
+  return 0
+}
+
+help() {
+  cat <<'E'
+aware: runtime awareness for LLM agents
+
+  aware now              current time
+  aware env              machine, resources, tools
+  aware tick             per-turn line: time, gaps, tokens, peers, inbox
+  aware tok              usage limits / context (needs statusline feed or transcript)
+  aware ps               other agent sessions on this machine
+  aware hist [n]         recently ended sessions
+  aware mem [size]       usable RAM after peer claims and reserve; exit 3 if size does not fit
+  aware claim <size> [n] announce a RAM claim (e.g. 23G "llama build")
+  aware release          drop your claim
+  aware msg <pid|all> t  message peer session(s)
+  aware inbox            read messages for this session
+  aware statusline       statusline feed (stdin JSON); chain with AWARE_STATUSLINE_NEXT
+  aware hook start|prompt|end   for agent hooks
+
+env: AWARE_HOME (~/.aware), AWARE_ID, AWARE_RESERVE (4G), AWARE_AGENT, AWARE_STATUSLINE_NEXT
+E
+}
+
+c=${1:-help}
+[ $# -gt 0 ] && shift
+case "$c" in
+  now) cmd_now ;;
+  env) cmd_env ;;
+  tick) cmd_tick "" ;;
+  tok|tokens) cmd_tok ;;
+  ps) cmd_ps ;;
+  hist|history) cmd_hist "$@" ;;
+  mem) cmd_mem "$@" ;;
+  claim) cmd_claim "$@" ;;
+  release) cmd_release ;;
+  msg) cmd_msg "$@" ;;
+  inbox) cmd_inbox ;;
+  statusline) cmd_sl ;;
+  hook) cmd_hook "$@" ;;
+  id) echo "$ID" ;;
+  *) help ;;
+esac
