@@ -1,9 +1,18 @@
 {
   "name": "aware",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Runtime awareness for agents: time, environment, peer sessions, token limits, user expertise.",
-  "author": { "name": "Silvertree2010" },
+  "author": {
+    "name": "Silvertree2010"
+  },
   "homepage": "https://github.com/Silvertree2010/aware",
   "license": "AGPL-3.0-only",
-  "keywords": ["awareness", "time", "resources", "multi-session", "usage-limits"]
+  "keywords": [
+    "awareness",
+    "time",
+    "resources",
+    "multi-session",
+    "usage-limits"
+  ],
+  "icon": ".claude-plugin/icon.png"
 }
