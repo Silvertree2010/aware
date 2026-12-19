@@ -143,7 +143,7 @@ cmd_env() {
     load=$(cut -d' ' -f1 /proc/loadavg)
   fi
   disk=$(df -h "${PWD}" 2>/dev/null | awk 'NR==2{print $4" free of "$2" ("$5" used)"}')
-  echo "machine $(hostname 2>/dev/null) | $osn | $(uname -m) | where=$(cloud)"
+  echo "machine $(hostname 2>/dev/null || uname -n) | $osn | $(uname -m) | where=$(cloud)"
   echo "cpu $cpu | $cores cores | load1=$load"
   echo "ram $(hum "$(ramfree)") free of $(hum "$(ramtot)")"
   echo "gpu $gpu"
