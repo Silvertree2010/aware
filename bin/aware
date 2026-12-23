@@ -335,7 +335,11 @@ cmd_hook() {
       [ -f "$H/ended.log" ] && cmd_hist 3 | sed 's/^/[aware] /'
       ;;
     prompt) cmd_tick "$in" ;;
-    end) prune; rm -f "$F" "$F.json" ;;
+    end)
+      prune
+      # log clean exits too; prune only catches sessions that died without this hook
+      [ -f "$F" ] && echo "$(rd start "$F")|$NOW|$(rd agent "$F")|$(rd cwd "$F")|$(rd n "$F")" >> "$H/ended.log"
+      rm -f "$F" "$F.json" ;;
     *) die "usage: aware hook start|prompt|end" ;;
   esac
   return 0
